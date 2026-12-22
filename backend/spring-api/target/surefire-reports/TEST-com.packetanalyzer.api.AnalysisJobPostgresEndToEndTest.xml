@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://maven.apache.org/surefire/maven-surefire-plugin/xsd/surefire-test-report-3.0.xsd" version="3.0" name="com.packetanalyzer.api.AnalysisJobPostgresEndToEndTest" time="0.006" tests="1" errors="0" skipped="1" failures="0">
+  <properties/>
+  <testcase name="uploadedCaptureCompletesDownloadsAndSurvivesApiRestart" classname="com.packetanalyzer.api.AnalysisJobPostgresEndToEndTest" time="0.0">
+    <skipped message="disabledWithoutDocker is true and Docker is not available"/>
+    <system-out><![CDATA[01:15:18.295 [main] INFO org.testcontainers.dockerclient.DockerMachineClientProviderStrategy -- docker-machine executable was not found on PATH ([C:\Program Files\Eclipse Adoptium\jdk-17.0.19.10-hotspot\bin, C:\Program Files\Common Files\Oracle\Java\javapath, C:\WINDOWS\system32, C:\WINDOWS, C:\WINDOWS\System32\Wbem, C:\WINDOWS\System32\WindowsPowerShell\v1.0\, C:\WINDOWS\System32\OpenSSH\, C:\Program Files\nodejs\, C:\Program Files\Git\cmd, C:\Program Files\Java\jdk-25.0.2\bin, C:\Program Files\apache-maven-3.9.16\bin, C:\Program Files\gradle-9.5.1-bin\gradle-9.5.1\bin, C:\Program Files\MySQL\MySQL Server 8.0\bin, C:\Program Files\MySQL\MySQL Shell 8.0\bin\, C:\Users\Amit Das\AppData\Local\Programs\Python\Python313\Scripts\, C:\Users\Amit Das\AppData\Local\Programs\Python\Python313\, C:\Users\Amit Das\AppData\Local\Microsoft\WindowsApps, C:\Users\Amit Das\AppData\Local\Programs\Microsoft VS Code\bin, C:\Program Files\JetBrains\PyCharm 2024.3.2\bin, , C:\Users\Amit Das\AppData\Roaming\npm, C:\msys64\mingw64\bin, C:\Program Files\JetBrains\IntelliJ IDEA 2026.1.3\bin, C:\Users\Amit Das\AppData\Local\Programs\Microsoft VS Code\bin\copilot-shim])
+01:15:18.301 [main] ERROR org.testcontainers.dockerclient.DockerClientProviderStrategy -- Could not find a valid Docker environment. Please check configuration. Attempted configurations were:
+As no valid configuration was found, execution cannot continue.
+See https://java.testcontainers.org/on_failure.html for more details.
+]]></system-out>
+  </testcase>
+</testsuite>

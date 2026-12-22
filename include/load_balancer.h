@@ -24,12 +24,13 @@ namespace DPI {
 // 4. Forwards packet to appropriate FP queue
 //
 // Load Balancing Strategy:
-// - Consistent hashing ensures same flow always goes to same FP
+// - Both directions use the same flow key and reach the same FP
+// - The quotient selects the LB and the remainder selects its local FP
 // - This is critical for proper connection tracking and DPI
 //
 // Example with 2 LBs and 4 FPs:
-//   LB0 handles FP0, FP1 (hash % 2 == 0 or 1)
-//   LB1 handles FP2, FP3 (hash % 2 == 0 or 1, but offset by 2)
+//   LB0 handles FP0, FP1 (hash % 4 is 0 or 1)
+//   LB1 handles FP2, FP3 (hash % 4 is 2 or 3)
 //
 // ============================================================================
 

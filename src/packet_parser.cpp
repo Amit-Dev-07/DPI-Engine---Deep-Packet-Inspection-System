@@ -4,13 +4,15 @@
 #include <iomanip>
 #include <cstring>
 
-// Use portable byte order functions
-using PortableNet::netToHost16;
-using PortableNet::netToHost32;
+namespace {
+uint16_t read16(const uint8_t* bytes) {
+    return static_cast<uint16_t>((bytes[0] << 8) | bytes[1]);
+}
 
-// Wrapper macros for compatibility
-#define ntohs(x) netToHost16(x)
-#define ntohl(x) netToHost32(x)
+uint32_t read32(const uint8_t* bytes) {
+    return (static_cast<uint32_t>(read16(bytes)) << 16) | read16(bytes + 2);
+}
+}
 
 namespace PacketAnalyzer {
 
@@ -35,12 +37,21 @@ bool PacketParser::parse(const RawPacket& raw, ParsedPacket& parsed) {
             return false;
         }
         
-        // Parse transport layer based on protocol
+        const auto ip = data + 14;
+        const auto ip_length = read16(ip + 2);
+        if (ip_length < offset - 14 || ip_length > len - 14) return false;
+        len = 14 + ip_length;
+        if (read16(ip + 6) & 0x3FFF) return true;
+
         if (parsed.protocol == Protocol::TCP) {
             if (!parseTCP(data, len, parsed, offset)) {
                 return false;
             }
         } else if (parsed.protocol == Protocol::UDP) {
+            if (len - offset < 8) return false;
+            const auto udp_length = read16(data + offset + 4);
+            if (udp_length < 8 || udp_length > len - offset) return false;
+            len = offset + udp_length;
             if (!parseUDP(data, len, parsed, offset)) {
                 return false;
             }
@@ -75,7 +86,7 @@ bool PacketParser::parseEthernet(const uint8_t* data, size_t len,
     parsed.src_mac = macToString(data + 6);
     
     // Parse EtherType (bytes 12-13, big-endian)
-    parsed.ether_type = ntohs(*reinterpret_cast<const uint16_t*>(data + 12));
+    parsed.ether_type = read16(data + 12);
     
     offset = ETH_HEADER_LEN;
     return true;
@@ -138,17 +149,11 @@ bool PacketParser::parseTCP(const uint8_t* data, size_t len,
     const uint8_t* tcp_data = data + offset;
     
     // Source port (bytes 0-1)
-    parsed.src_port = ntohs(*reinterpret_cast<const uint16_t*>(tcp_data));
-    
-    // Destination port (bytes 2-3)
-    parsed.dest_port = ntohs(*reinterpret_cast<const uint16_t*>(tcp_data + 2));
-    
-    // Sequence number (bytes 4-7)
-    parsed.seq_number = ntohl(*reinterpret_cast<const uint32_t*>(tcp_data + 4));
-    
-    // Acknowledgment number (bytes 8-11)
-    parsed.ack_number = ntohl(*reinterpret_cast<const uint32_t*>(tcp_data + 8));
-    
+    parsed.src_port = read16(tcp_data);
+    parsed.dest_port = read16(tcp_data + 2);
+    parsed.seq_number = read32(tcp_data + 4);
+    parsed.ack_number = read32(tcp_data + 8);
+
     // Data offset (upper 4 bits of byte 12) - header length in 32-bit words
     uint8_t data_offset = (tcp_data[12] >> 4) & 0x0F;
     size_t tcp_header_len = data_offset * 4;
@@ -178,11 +183,9 @@ bool PacketParser::parseUDP(const uint8_t* data, size_t len,
     const uint8_t* udp_data = data + offset;
     
     // Source port (bytes 0-1)
-    parsed.src_port = ntohs(*reinterpret_cast<const uint16_t*>(udp_data));
-    
-    // Destination port (bytes 2-3)
-    parsed.dest_port = ntohs(*reinterpret_cast<const uint16_t*>(udp_data + 2));
-    
+    parsed.src_port = read16(udp_data);
+    parsed.dest_port = read16(udp_data + 2);
+
     parsed.has_udp = true;
     offset += UDP_HEADER_LEN;
     

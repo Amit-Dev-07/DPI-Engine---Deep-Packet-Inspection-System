@@ -1,5 +1,7 @@
 #include "dpi_engine.h"
 #include <iostream>
+#include <filesystem>
+#include <random>
 #include <sstream>
 #include <iomanip>
 #include <chrono>
@@ -10,6 +12,35 @@
 namespace {
 
 constexpr size_t kContentWidth = 68;
+
+class PendingCapture {
+public:
+    bool open(const std::filesystem::path& destination, std::ofstream& stream) {
+        std::error_code error;
+        auto folder = destination.parent_path() /
+            (".dpi-output-" + std::to_string(std::random_device{}()));
+        if (!std::filesystem::create_directory(folder, error)) return false;
+        directory_ = folder;
+        stream.open(directory_ / "output.pcap", std::ios::binary);
+        return stream.is_open();
+    }
+
+    bool publish(const std::filesystem::path& destination) {
+        std::error_code error;
+        std::filesystem::rename(directory_ / "output.pcap", destination, error);
+        return !error;
+    }
+
+    ~PendingCapture() {
+        if (directory_.empty()) return;
+        std::error_code ignored;
+        std::filesystem::remove(directory_ / "output.pcap", ignored);
+        std::filesystem::remove(directory_, ignored);
+    }
+
+private:
+    std::filesystem::path directory_;
+};
 
 std::string fitLine(const std::string& text) {
     if (text.size() >= kContentWidth) {
@@ -202,30 +233,51 @@ bool DPIEngine::processFile(const std::string& input_file,
         }
     }
     
-    // Open output file
-    output_file_.open(output_file, std::ios::binary);
-    if (!output_file_.is_open()) {
-        std::cerr << "[DPIEngine] Error: Cannot open output file\n";
+    PacketAnalyzer::PcapReader reader;
+    if (!reader.open(input_file)) return false;
+
+    std::error_code error;
+    if (std::filesystem::equivalent(input_file, output_file, error)) {
+        std::cerr << "[PCAP_ERROR] Input and output must be different files.\n";
         return false;
     }
-    
-    // Start processing threads
+    PendingCapture pending;
+    if (std::filesystem::exists(output_file, error) &&
+        !std::filesystem::is_regular_file(output_file, error)) {
+        std::cerr << "[PCAP_ERROR] Output must be a regular PCAP file.\n";
+        return false;
+    }
+    if (!pending.open(output_file, output_file_) || !writeOutputHeader(reader.getGlobalHeader())) {
+        if (output_file_.is_open()) output_file_.close();
+        std::cerr << "[PCAP_ERROR] Cannot write the output PCAP header.\n";
+        return false;
+    }
+
     start();
-    
-    // Start reader thread
-    reader_thread_ = std::thread(&DPIEngine::readerThreadFunc, this, input_file);
-    
+    reader_thread_ = std::thread(&DPIEngine::readerThreadFunc, this, std::ref(reader));
+
     // Wait for completion
     waitForCompletion();
     
     // Stop all threads after the reader is done; each stage drains its queue.
     stop();
     
-    // Close output file
-    if (output_file_.is_open()) {
-        output_file_.close();
+    output_file_.close();
+    if (reader.hasError()) return false;
+    if (!output_file_) {
+        std::cerr << "[PCAP_ERROR] Could not finish writing the output PCAP.\n";
+        return false;
     }
-    
+    if (stats_.total_packets != stats_.processedPackets() + stats_.skippedPackets() ||
+        stats_.processedPackets() != stats_.forwarded_packets + stats_.dropped_packets) {
+        std::cerr << "[PCAP_ERROR] Packet totals did not reconcile after queue shutdown.\n";
+        return false;
+    }
+    if (!pending.publish(output_file)) {
+        std::cerr << "[PCAP_ERROR] Cannot save the filtered PCAP at the requested path.\n";
+        return false;
+    }
+
     // Print final report
     std::cout << generateReport();
     std::cout << fp_manager_->generateClassificationReport();
@@ -233,41 +285,28 @@ bool DPIEngine::processFile(const std::string& input_file,
     return true;
 }
 
-void DPIEngine::readerThreadFunc(const std::string& input_file) {
-    PacketAnalyzer::PcapReader reader;
-    
-    if (!reader.open(input_file)) {
-        std::cerr << "[Reader] Error: Cannot open input file\n";
-        return;
-    }
-    
-    // Write PCAP header to output
-    writeOutputHeader(reader.getGlobalHeader());
-    
+void DPIEngine::readerThreadFunc(PacketAnalyzer::PcapReader& reader) {
     PacketAnalyzer::RawPacket raw;
     PacketAnalyzer::ParsedPacket parsed;
-    uint32_t packet_id = 0;
-    
     std::cout << "[Reader] Starting packet processing...\n";
-    
+
     while (reader.readNextPacket(raw)) {
-        // Parse the packet
-        if (!PacketAnalyzer::PacketParser::parse(raw, parsed)) {
-            continue;  // Skip unparseable packets
+        const uint64_t packet_id = ++stats_.total_packets;
+        stats_.total_bytes += raw.data.size();
+        if (packet_id % 1000 == 0) {
+            std::cout << "[PROGRESS_PACKETS] " << packet_id << '\n' << std::flush;
         }
-        
-        // Only process IP packets with TCP/UDP
-        if (!parsed.has_ip || (!parsed.has_tcp && !parsed.has_udp)) {
+
+        if (!PacketAnalyzer::PacketParser::parse(raw, parsed)) {
+            ++stats_.malformed_packets;
             continue;
         }
-        
-        // Create packet job
-        PacketJob job = createPacketJob(raw, parsed, packet_id++);
-        
-        // Update global stats
-        stats_.total_packets++;
-        stats_.total_bytes += raw.data.size();
-        
+        if (!parsed.has_tcp && !parsed.has_udp) {
+            ++stats_.other_packets;
+            continue;
+        }
+        PacketJob job = createPacketJob(raw, parsed, packet_id);
+
         if (parsed.has_tcp) {
             stats_.tcp_packets++;
         } else if (parsed.has_udp) {
@@ -279,17 +318,17 @@ void DPIEngine::readerThreadFunc(const std::string& input_file) {
         lb.getInputQueue().push(std::move(job));
     }
     
-    std::cout << "[Reader] Finished reading " << packet_id << " packets\n";
-    reader.close();
+    std::cout << "[PROGRESS_PACKETS] " << stats_.total_packets.load() << '\n' << std::flush;
 }
 
 PacketJob DPIEngine::createPacketJob(const PacketAnalyzer::RawPacket& raw,
                                       const PacketAnalyzer::ParsedPacket& parsed,
-                                      uint32_t packet_id) {
+                                      uint64_t packet_id) {
     PacketJob job;
     job.packet_id = packet_id;
     job.ts_sec = raw.header.ts_sec;
     job.ts_usec = raw.header.ts_usec;
+    job.original_length = raw.header.orig_len;
     
     // Set five-tuple - parse IP addresses from string back to uint32
     auto parseIP = [](const std::string& ip) -> uint32_t {
@@ -321,31 +360,12 @@ PacketJob DPIEngine::createPacketJob(const PacketAnalyzer::RawPacket& raw,
     // Copy packet data
     job.data = raw.data;
     
-    // Calculate offsets
-    job.eth_offset = 0;
-    job.ip_offset = 14;  // Ethernet header is 14 bytes
-    
-    // IP header length
-    if (job.data.size() > 14) {
-        uint8_t ip_ihl = job.data[14] & 0x0F;
-        size_t ip_header_len = ip_ihl * 4;
-        job.transport_offset = 14 + ip_header_len;
-        
-        // Transport header length
-        if (parsed.has_tcp && job.data.size() >= job.transport_offset + 13) {
-            uint8_t tcp_data_offset = (job.data[job.transport_offset + 12] >> 4) & 0x0F;
-            size_t tcp_header_len = tcp_data_offset * 4;
-            job.payload_offset = job.transport_offset + tcp_header_len;
-        } else if (parsed.has_udp && job.data.size() >= job.transport_offset + 8) {
-            job.payload_offset = job.transport_offset + 8;  // UDP header is 8 bytes
-        }
-        
-        if (job.payload_offset < job.data.size()) {
-            job.payload_length = job.data.size() - job.payload_offset;
-            job.payload_data = job.data.data() + job.payload_offset;
-        }
-    }
-    
+    job.ip_offset = 14;
+    job.transport_offset = job.ip_offset + (job.data[job.ip_offset] & 0x0F) * 4;
+    job.payload_length = parsed.payload_length;
+    job.payload_offset = parsed.payload_data
+        ? static_cast<size_t>(parsed.payload_data - raw.data.data()) : job.data.size();
+
     return job;
 }
 
@@ -370,7 +390,6 @@ void DPIEngine::handleOutput(const PacketJob& job, PacketAction action) {
         return;
     }
     
-    stats_.forwarded_packets++;
     output_queue_.push(job);
 }
 
@@ -393,10 +412,11 @@ void DPIEngine::writeOutputPacket(const PacketJob& job) {
     pkt_header.ts_sec = job.ts_sec;
     pkt_header.ts_usec = job.ts_usec;
     pkt_header.incl_len = job.data.size();
-    pkt_header.orig_len = job.data.size();
+    pkt_header.orig_len = job.original_length;
     
     output_file_.write(reinterpret_cast<const char*>(&pkt_header), sizeof(pkt_header));
     output_file_.write(reinterpret_cast<const char*>(job.data.data()), job.data.size());
+    if (output_file_) ++stats_.forwarded_packets;
 }
 
 // ============================================================================
@@ -486,18 +506,19 @@ std::string DPIEngine::generateReport() const {
     ss << metric("Total Bytes", stats_.total_bytes.load());
     ss << metric("TCP Packets", stats_.tcp_packets.load());
     ss << metric("UDP Packets", stats_.udp_packets.load());
+    ss << metric("Processed", stats_.processedPackets());
+    ss << metric("Skipped", stats_.skippedPackets());
+    ss << metric("  Unsupported", stats_.other_packets.load());
+    ss << metric("  Malformed/incomplete", stats_.malformed_packets.load());
 
     ss << section("FILTERING STATISTICS");
     ss << metric("Forwarded", stats_.forwarded_packets.load());
     ss << metric("Dropped/Blocked", stats_.dropped_packets.load());
     
-    if (stats_.total_packets > 0) {
-        double drop_rate = 100.0 * stats_.dropped_packets.load() / stats_.total_packets.load();
-        std::ostringstream value;
-        value << std::fixed << std::setprecision(2) << drop_rate << "%";
-        ss << metric("Drop Rate", value.str());
-    }
-    
+    std::ostringstream value;
+    value << std::fixed << std::setprecision(2) << stats_.dropRate() << "%";
+    ss << metric("Drop Rate (processed)", value.str());
+
     if (lb_manager_) {
         auto lb_stats = lb_manager_->getAggregatedStats();
         ss << section("LOAD BALANCER STATISTICS");
@@ -545,9 +566,7 @@ bool DPIEngine::saveJsonReport(const std::string& filename,
 
     const uint64_t total_packets = stats_.total_packets.load();
     const uint64_t dropped_packets = stats_.dropped_packets.load();
-    const double drop_rate = total_packets > 0
-        ? (100.0 * static_cast<double>(dropped_packets) / static_cast<double>(total_packets))
-        : 0.0;
+    const double drop_rate = stats_.dropRate();
 
     LBManager::AggregatedStats lb_stats{0, 0};
     if (lb_manager_) {
@@ -594,6 +613,9 @@ bool DPIEngine::saveJsonReport(const std::string& filename,
     file << "    \"total_bytes\": " << stats_.total_bytes.load() << ",\n";
     file << "    \"tcp_packets\": " << stats_.tcp_packets.load() << ",\n";
     file << "    \"udp_packets\": " << stats_.udp_packets.load() << ",\n";
+    file << "    \"processed_packets\": " << stats_.processedPackets() << ",\n";
+    file << "    \"skipped_packets\": " << stats_.skippedPackets() << ",\n";
+    file << "    \"malformed_packets\": " << stats_.malformed_packets.load() << ",\n";
     file << "    \"other_packets\": " << stats_.other_packets.load() << "\n";
     file << "  },\n";
     file << "  \"filtering_statistics\": {\n";
@@ -656,6 +678,7 @@ bool DPIEngine::saveJsonReport(const std::string& filename,
     file << "  }\n";
     file << "}\n";
 
+    file.close();
     return file.good();
 }
 

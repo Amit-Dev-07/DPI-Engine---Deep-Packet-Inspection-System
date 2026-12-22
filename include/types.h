@@ -33,6 +33,13 @@ struct FiveTuple {
     FiveTuple reverse() const {
         return {dst_ip, src_ip, dst_port, src_port, protocol};
     }
+
+    FiveTuple flowKey() const {
+        if (src_ip > dst_ip || (src_ip == dst_ip && src_port > dst_port)) {
+            return reverse();
+        }
+        return *this;
+    }
     
     std::string toString() const;
 };
@@ -129,14 +136,16 @@ struct Connection {
     // For TCP state tracking
     bool syn_seen = false;
     bool syn_ack_seen = false;
-    bool fin_seen = false;
+    bool fin_out_seen = false;
+    bool fin_in_seen = false;
 };
 
 // ============================================================================
 // Packet wrapper for queue passing
 // ============================================================================
 struct PacketJob {
-    uint32_t packet_id;
+    uint64_t packet_id;
+    uint32_t original_length = 0;
     FiveTuple tuple;
     std::vector<uint8_t> data;
     size_t eth_offset = 0;
@@ -163,6 +172,14 @@ struct DPIStats {
     std::atomic<uint64_t> tcp_packets{0};
     std::atomic<uint64_t> udp_packets{0};
     std::atomic<uint64_t> other_packets{0};
+    std::atomic<uint64_t> malformed_packets{0};
+
+    uint64_t processedPackets() const { return tcp_packets.load() + udp_packets.load(); }
+    uint64_t skippedPackets() const { return other_packets.load() + malformed_packets.load(); }
+    double dropRate() const {
+        const auto processed = processedPackets();
+        return processed ? 100.0 * dropped_packets.load() / processed : 0.0;
+    }
     std::atomic<uint64_t> active_connections{0};
     
     // Non-copyable due to atomics

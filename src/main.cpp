@@ -135,6 +135,8 @@ int main(int argc, char* argv[]) {
         }
     }
     
+    if (reader.hasError()) return 1;
+
     // Summary
     std::cout << "\n====================================\n";
     std::cout << "Summary:\n";

@@ -8,6 +8,8 @@
 namespace {
 
 constexpr size_t kContentWidth = 68;
+constexpr uint8_t kSyn = 0x02;
+constexpr uint8_t kAck = 0x10;
 
 std::string fitLine(const std::string& text) {
     if (text.size() >= kContentWidth) {
@@ -124,33 +126,29 @@ void FastPathProcessor::run() {
 
 PacketAction FastPathProcessor::processPacket(PacketJob& job) {
     // Get or create connection
-    Connection* conn = conn_tracker_.getOrCreateConnection(job.tuple);
+    const bool is_tcp = job.tuple.protocol == 6;
+    const bool opening_syn = is_tcp && (job.tcp_flags & (kSyn | kAck)) == kSyn;
+    Connection* conn = conn_tracker_.getOrCreateConnection(job.tuple, opening_syn);
     if (!conn) {
         // Should not happen, but handle gracefully
         return PacketAction::FORWARD;
     }
     
     // Update connection stats
-    bool is_outbound = true;  // In this model, all packets from user are outbound
+    const bool is_outbound = job.tuple == conn->tuple;
     conn_tracker_.updateConnection(conn, job.data.size(), is_outbound);
-    
-    // Update TCP state if applicable
-    if (job.tuple.protocol == 6) {  // TCP
-        updateTCPState(conn, job.tcp_flags);
+
+    PacketAction action = conn->action;
+    if (action != PacketAction::DROP && conn->state != ConnectionState::CLOSED) {
+        if (conn->state != ConnectionState::CLASSIFIED && job.payload_length > 0) {
+            inspectPayload(job, conn);
+        }
+        action = checkRules(job, conn);
     }
-    
-    // If connection is already blocked, drop immediately
-    if (conn->state == ConnectionState::BLOCKED) {
-        return PacketAction::DROP;
+    if (is_tcp) {
+        updateTCPState(conn, job.tcp_flags, is_outbound);
     }
-    
-    // If connection not yet classified, try to inspect payload
-    if (conn->state != ConnectionState::CLASSIFIED && job.payload_length > 0) {
-        inspectPayload(job, conn);
-    }
-    
-    // Check rules (even for classified connections, as rules might change)
-    return checkRules(job, conn);
+    return action;
 }
 
 void FastPathProcessor::inspectPayload(PacketJob& job, Connection* conn) {
@@ -289,35 +287,31 @@ PacketAction FastPathProcessor::checkRules(const PacketJob& job, Connection* con
     return PacketAction::FORWARD;
 }
 
-void FastPathProcessor::updateTCPState(Connection* conn, uint8_t tcp_flags) {
-    constexpr uint8_t SYN = 0x02;
-    constexpr uint8_t ACK = 0x10;
+void FastPathProcessor::updateTCPState(Connection* conn, uint8_t tcp_flags, bool is_outbound) {
     constexpr uint8_t FIN = 0x01;
     constexpr uint8_t RST = 0x04;
     
-    if (tcp_flags & SYN) {
-        if (tcp_flags & ACK) {
+    if (tcp_flags & kSyn) {
+        if ((tcp_flags & kAck) && !is_outbound) {
             conn->syn_ack_seen = true;
-        } else {
+        } else if (!(tcp_flags & kAck) && is_outbound) {
             conn->syn_seen = true;
         }
     }
     
-    if (conn->syn_seen && conn->syn_ack_seen && (tcp_flags & ACK)) {
+    if (conn->syn_seen && conn->syn_ack_seen && is_outbound &&
+        (tcp_flags & (kSyn | kAck)) == kAck) {
         if (conn->state == ConnectionState::NEW) {
             conn->state = ConnectionState::ESTABLISHED;
         }
     }
     
     if (tcp_flags & FIN) {
-        conn->fin_seen = true;
+        if (is_outbound) conn->fin_out_seen = true;
+        else conn->fin_in_seen = true;
     }
     
-    if (tcp_flags & RST) {
-        conn->state = ConnectionState::CLOSED;
-    }
-    
-    if (conn->fin_seen && (tcp_flags & ACK)) {
+    if ((tcp_flags & RST) || (conn->fin_out_seen && conn->fin_in_seen)) {
         conn->state = ConnectionState::CLOSED;
     }
 }

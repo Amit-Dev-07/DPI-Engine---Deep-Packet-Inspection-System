@@ -173,12 +173,12 @@ private:
     void writeOutputPacket(const PacketJob& job);
     
     // Reader function
-    void readerThreadFunc(const std::string& input_file);
+    void readerThreadFunc(PacketAnalyzer::PcapReader& reader);
     
     // Convert ParsedPacket to PacketJob
     PacketJob createPacketJob(const PacketAnalyzer::RawPacket& raw,
                                const PacketAnalyzer::ParsedPacket& parsed,
-                               uint32_t packet_id);
+                               uint64_t packet_id);
 };
 
 } // namespace DPI

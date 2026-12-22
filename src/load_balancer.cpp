@@ -71,7 +71,7 @@ void LoadBalancer::run() {
 int LoadBalancer::selectFP(const FiveTuple& tuple) {
     // Hash the five-tuple and map to one of our FPs
     FiveTupleHash hasher;
-    size_t hash = hasher(tuple);
+    size_t hash = hasher(tuple.flowKey());
     return hash % num_fps_;
 }
 
@@ -126,10 +126,8 @@ void LBManager::stopAll() {
 }
 
 LoadBalancer& LBManager::getLBForPacket(const FiveTuple& tuple) {
-    // First level of load balancing: select LB based on hash
-    FiveTupleHash hasher;
-    size_t hash = hasher(tuple);
-    int lb_index = hash % lbs_.size();
+    const size_t hash = FiveTupleHash{}(tuple.flowKey());
+    const size_t lb_index = (hash / fps_per_lb_) % lbs_.size();
     return *lbs_[lb_index];
 }
 

@@ -104,7 +104,7 @@ A **connection** (or "flow") is uniquely identified by 5 values:
 | Protocol | TCP (6) | TCP or UDP |
 
 **Why is this important?** 
-- All packets with the same 5-tuple belong to the same connection
+- A five-tuple and its reverse identify the same tracked flow
 - If we block one packet of a connection, we should block all of them
 - This is how we "track" conversations between computers
 
@@ -293,14 +293,14 @@ tuple.src_port = parsed.src_port;
 tuple.dst_port = parsed.dest_port;
 tuple.protocol = parsed.protocol;
 
-Flow& flow = flows[tuple];  // Get or create
+Flow& flow = flows[tuple.flowKey()];
 ```
 
 **What happens:**
-- The flow table is a hash map: `FiveTuple → Flow`
-- If this 5-tuple exists, we get the existing flow
-- If not, a new flow is created
-- All packets with the same 5-tuple share the same flow
+- `flowKey()` orders the two (IP, port) pairs and retains the protocol, so requests and replies share one entry. TCP and UDP stay separate.
+- The first packet defines the outbound direction for packet and byte counters. If the capture starts midstream, this may be the server's direction.
+- Filtering uses each packet's original source and destination. Once blocked, the flow drops subsequent packets in both directions.
+- A TCP reset or FINs from both endpoints close the flow. A new opening SYN on a closed tuple starts fresh.
 
 ### Step 5: Extract SNI (Deep Packet Inspection)
 
@@ -414,7 +414,7 @@ The multi-threaded version (`dpi_mt.cpp`) adds **parallelism** for high performa
                     └────────┬────────┘
                              │
               ┌──────────────┴──────────────┐
-              │      hash(5-tuple) % 2      │
+              │       (hash / 2) % 2        │
               ▼                             ▼
     ┌─────────────────┐           ┌─────────────────┐
     │  LB0 Thread     │           │  LB1 Thread     │
@@ -447,20 +447,16 @@ The multi-threaded version (`dpi_mt.cpp`) adds **parallelism** for high performa
 
 1. **Load Balancers (LBs):** Distribute work across FPs
 2. **Fast Paths (FPs):** Do the actual DPI processing
-3. **Consistent Hashing:** Same 5-tuple always goes to same FP
+3. **Flow affinity:** With a fixed worker layout, both directions of a flow reach the same FP.
 
-**Why consistent hashing matters:**
-```
-Connection: 192.168.1.100:54321 → 142.250.185.206:443
+For the hash `h` of the canonical flow key, the reader selects the load balancer with
+`(h / fps_per_lb) % num_lbs` using integer division. The load balancer
+selects its local worker with `h % fps_per_lb`. Together these select
+global worker `h % (num_lbs * fps_per_lb)`.
 
-Packet 1 (SYN):         hash → FP2
-Packet 2 (SYN-ACK):     hash → FP2  (same FP!)
-Packet 3 (Client Hello): hash → FP2  (same FP!)
-Packet 4 (Data):        hash → FP2  (same FP!)
-
-All packets of this connection go to FP2.
-FP2 can track the flow state correctly.
-```
+With two load balancers and two workers each, hash values 0, 1, 2 and 3
+route to FP0, FP1, FP2 and FP3 respectively. Every worker is reachable.
+Actual packet counts depend on the mix and sizes of flows.
 
 ### Detailed Flow
 
@@ -472,7 +468,7 @@ while (reader.readNextPacket(raw)) {
     Packet pkt = createPacket(raw);
     
     // Hash to select Load Balancer
-    size_t lb_idx = hash(pkt.tuple) % num_lbs;
+    size_t lb_idx = (hash(pkt.tuple.flowKey()) / fps_per_lb) % num_lbs;
     
     // Push to LB's queue
     lbs_[lb_idx]->queue().push(pkt);
@@ -488,7 +484,7 @@ void LoadBalancer::run() {
         auto pkt = input_queue_.pop();
         
         // Hash to select Fast Path
-        size_t fp_idx = hash(pkt.tuple) % num_fps_;
+        size_t fp_idx = hash(pkt.tuple.flowKey()) % num_fps_;
         
         // Push to FP's queue
         fps_[fp_idx]->queue().push(pkt);
@@ -505,7 +501,7 @@ void FastPath::run() {
         auto pkt = input_queue_.pop();
         
         // Look up flow (each FP has its own flow table)
-        Flow& flow = flows_[pkt.tuple];
+        Flow& flow = flows_[pkt.tuple.flowKey()];
         
         // Classify (SNI extraction)
         classifyFlow(pkt, flow);
@@ -575,7 +571,15 @@ class TSQueue {
 
 ### pcap_reader.h / pcap_reader.cpp
 
-**Purpose:** Read network captures saved by Wireshark
+The engine reads classic Ethernet PCAP 2.4 with microsecond timestamps in either byte order.
+For PCAPNG or nanosecond captures, export to this format before uploading.
+The web upload limit defaults to 50 MB. A valid header without records represents an empty capture.
+
+The reader validates the global header and every record. Captured lengths must be
+positive and at most 65,535 bytes, the snapshot length and the original length.
+A broken record, invalid timestamp or output write error fails the analysis.
+The CLI exits with a nonzero status. The API rejects invalid upload headers
+before submitting a job and marks a job failed if the engine encounters a later error.
 
 **Key structures:**
 ```cpp
@@ -1032,6 +1036,19 @@ The included 	est_dpi.pcap file is intentionally kept because it is a sample inp
 ---
 
 ## 12. Understanding the Output
+
+Each complete PCAP record contributes one packet and its captured bytes to the totals.
+The engine checks these counts after all queues drain.
+
+- `total_packets = processed_packets + skipped_packets`
+- `processed_packets = tcp_packets + udp_packets = forwarded_packets + dropped_packets`
+- `skipped_packets = other_packets + malformed_packets`
+
+Unsupported frames (including IPv6, ARP and fragmented IPv4) count as other.
+Incomplete or malformed Ethernet, IPv4, TCP or UDP headers count as malformed.
+Skipped packets are excluded from the filtered output. The drop rate is the percentage
+of processed packets blocked by rules, or zero when no packets were processed.
+Progress reports records read, including skipped frames.
 
 ### Sample Output
 

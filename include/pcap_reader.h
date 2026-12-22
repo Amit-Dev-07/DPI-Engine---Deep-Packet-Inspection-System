@@ -47,9 +47,10 @@ public:
     // Close the file
     void close();
     
-    // Read the next packet, returns false if no more packets
+    // A false result with no error indicates clean EOF.
     bool readNextPacket(RawPacket& packet);
-    
+    bool hasError() const { return failed_; }
+
     // Get the global header info
     const PcapGlobalHeader& getGlobalHeader() const { return global_header_; }
     
@@ -63,6 +64,8 @@ private:
     std::ifstream file_;
     PcapGlobalHeader global_header_;
     bool needs_byte_swap_ = false;
+    bool failed_ = false;
+    bool fail(const char* message);
     
     // Helper to swap bytes if needed
     uint16_t maybeSwap16(uint16_t value);

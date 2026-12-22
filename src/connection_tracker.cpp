@@ -14,11 +14,15 @@ ConnectionTracker::ConnectionTracker(int fp_id, size_t max_connections)
     : fp_id_(fp_id), max_connections_(max_connections) {
 }
 
-Connection* ConnectionTracker::getOrCreateConnection(const FiveTuple& tuple) {
-    auto it = connections_.find(tuple);
+Connection* ConnectionTracker::getOrCreateConnection(const FiveTuple& tuple, bool opening_syn) {
+    const FiveTuple key = tuple.flowKey();
+    auto it = connections_.find(key);
     
     if (it != connections_.end()) {
-        return &it->second;
+        if (!opening_syn || it->second.state != ConnectionState::CLOSED) {
+            return &it->second;
+        }
+        connections_.erase(it);
     }
     
     // Check if we need to evict old connections
@@ -33,25 +37,15 @@ Connection* ConnectionTracker::getOrCreateConnection(const FiveTuple& tuple) {
     conn.first_seen = std::chrono::steady_clock::now();
     conn.last_seen = conn.first_seen;
     
-    auto result = connections_.emplace(tuple, std::move(conn));
+    auto result = connections_.emplace(key, std::move(conn));
     total_seen_++;
     
     return &result.first->second;
 }
 
 Connection* ConnectionTracker::getConnection(const FiveTuple& tuple) {
-    auto it = connections_.find(tuple);
-    if (it != connections_.end()) {
-        return &it->second;
-    }
-    
-    // Try reverse tuple (for bidirectional matching)
-    auto rev = connections_.find(tuple.reverse());
-    if (rev != connections_.end()) {
-        return &rev->second;
-    }
-    
-    return nullptr;
+    auto it = connections_.find(tuple.flowKey());
+    return it == connections_.end() ? nullptr : &it->second;
 }
 
 void ConnectionTracker::updateConnection(Connection* conn, size_t packet_size, bool is_outbound) {
@@ -88,9 +82,8 @@ void ConnectionTracker::blockConnection(Connection* conn) {
 }
 
 void ConnectionTracker::closeConnection(const FiveTuple& tuple) {
-    auto it = connections_.find(tuple);
-    if (it != connections_.end()) {
-        it->second.state = ConnectionState::CLOSED;
+    if (auto* conn = getConnection(tuple)) {
+        conn->state = ConnectionState::CLOSED;
     }
 }
 

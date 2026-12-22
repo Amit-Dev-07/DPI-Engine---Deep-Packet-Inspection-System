@@ -1,4 +1,5 @@
 #include <iostream>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -134,6 +135,18 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    if (!json_report_file.empty()) {
+        std::error_code error;
+        if (json_report_file == output_file ||
+            std::filesystem::equivalent(json_report_file, input_file, error) ||
+            std::filesystem::equivalent(json_report_file, output_file, error) ||
+            std::filesystem::absolute(json_report_file).lexically_normal() ==
+                std::filesystem::absolute(output_file).lexically_normal()) {
+            std::cerr << "[PCAP_ERROR] Use separate files for input, output and JSON.\n";
+            return 1;
+        }
+    }
+
     DPIEngine engine(config);
 
     if (!engine.initialize()) {
@@ -165,7 +178,7 @@ int main(int argc, char* argv[]) {
 
     if (!json_report_file.empty()) {
         if (!engine.saveJsonReport(json_report_file, input_file, output_file)) {
-            std::cerr << "Failed to write JSON report: " << json_report_file << "\n";
+            std::cerr << "[PCAP_ERROR] Failed to write JSON report.\n";
             return 1;
         }
         std::cout << "JSON report written to: " << json_report_file << "\n";

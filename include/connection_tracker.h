@@ -30,7 +30,7 @@ public:
     
     // Get or create connection entry
     // Returns pointer to existing or newly created connection
-    Connection* getOrCreateConnection(const FiveTuple& tuple);
+    Connection* getOrCreateConnection(const FiveTuple& tuple, bool opening_syn = false);
     
     // Get existing connection (returns nullptr if not found)
     Connection* getConnection(const FiveTuple& tuple);
@@ -78,8 +78,7 @@ private:
     size_t max_connections_;
     
     // Connection table
-    // Note: FiveTuple hash ensures consistent mapping, so we don't need
-    // to handle bidirectional flows specially here
+    // Keys are canonical. Connection::tuple keeps the first packet's direction.
     std::unordered_map<FiveTuple, Connection, FiveTupleHash> connections_;
     
     // Statistics

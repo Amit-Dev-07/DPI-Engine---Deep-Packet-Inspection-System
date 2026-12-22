@@ -164,6 +164,8 @@ function App() {
   const [lastCommand, setLastCommand] = useState([]);
   const [activePreset, setActivePreset] = useState(null);
   const [lastUpdated, setLastUpdated] = useState(null);
+  const [activeJobId, setActiveJobId] = useState(null);
+  const initialLoad = React.useRef(true);
 
   useEffect(() => {
     fetch("report.json", { cache: "no-store" })
@@ -174,11 +176,13 @@ function App() {
         return response.json();
       })
       .then((data) => {
+        if (!initialLoad.current) return;
         setReport(data);
         setStatus("Loaded report.json from the dashboard folder.");
         setLastUpdated(new Date());
       })
       .catch(() => {
+        if (!initialLoad.current) return;
         setStatus("Showing sample data. Upload report.json or serve this folder after generating it.");
       });
   }, []);
@@ -198,48 +202,73 @@ function App() {
   function handleFile(event) {
     const file = event.target.files?.[0];
     if (!file) return;
-
-    const reader = new FileReader();
-    reader.onload = () => {
-      try {
-        const data = JSON.parse(reader.result);
-        setReport(data);
-        setStatus(`Loaded ${file.name}.`);
-      } catch (error) {
-        setStatus(`Could not parse ${file.name}: ${error.message}`);
-      }
-    };
-    reader.readAsText(file);
+    initialLoad.current = false;
+    setActiveJobId(null);
+    setIsRunning(true);
+    setStatus("Loading JSON report...");
+    file.text().then((text) => {
+      const data = JSON.parse(text);
+      if (!data?.packet_statistics || !data?.filtering_statistics) throw new Error("Invalid DPI report");
+      setReport(data);
+      setActivePreset(null);
+      setLastCommand([]);
+      setLastUpdated(new Date());
+      setStatus(`Loaded ${file.name}.`);
+    }).catch((error) => {
+      setStatus(`Could not load ${file.name}: ${error.message}`);
+    }).finally(() => setIsRunning(false));
+    event.target.value = "";
   }
 
-  async function runPreset(preset) {
+  async function readJob(response) {
+    if (response.status === 413) throw new Error("PCAP exceeds the server upload limit.");
+    const data = await response.json().catch(() => null);
+    if (!response.ok || !data?.id) {
+      throw new Error(data?.error || `Unable to read job (HTTP ${response.status}).`);
+    }
+    return data;
+  }
+
+  async function runPreset(preset, file = null) {
+    initialLoad.current = false;
+    setActiveJobId(null);
     setActivePreset(preset);
     setIsRunning(true);
-    setStatus(`Running ${preset.name} through Spring Boot REST API...`);
-
+    setLastCommand([]);
+    setStatus(file ? `Uploading ${file.name}...` : `Starting ${preset.name}...`);
     try {
-      const response = await fetch(`${API_BASE_URL}/analyze`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(preset.request),
-      });
-
-      const payload = await response.json();
-
-      if (!response.ok || !payload.success) {
-        const consoleHint = payload.consoleOutput ? ` Console: ${payload.consoleOutput.slice(-260)}` : "";
-        throw new Error(`${payload.message || "Analysis failed"}.${consoleHint}`);
+      if (file && (!file.size || !/\.pcap$/i.test(file.name))) {
+        throw new Error("Choose a nonempty classic .pcap file.");
       }
-
-      setReport(payload.report);
-      setLastCommand(payload.command || []);
+      if (file && file.size > 50 * 1024 * 1024) throw new Error("PCAP must be 50 MB or smaller.");
+      const form = new FormData();
+      form.append("request", new Blob([JSON.stringify(preset.request)], { type: "application/json" }));
+      if (file) form.append("file", file);
+      let job = await readJob(await fetch(`${API_BASE_URL}/jobs`, { method: "POST", body: form }));
+      while (job.status === "QUEUED" || job.status === "RUNNING") {
+        setStatus(`${job.stage || job.status} · ${formatNumber(job.packetsProcessed)} packets read`);
+        await new Promise((resolve) => window.setTimeout(resolve, 1000));
+        job = await readJob(await fetch(`${API_BASE_URL}/jobs/${job.id}`, { cache: "no-store" }));
+      }
+      if (job.status !== "COMPLETED") throw new Error(job.error || "Analysis failed.");
+      const result = JSON.parse(job.responseJson);
+      const packets = result.report.packet_statistics;
+      setReport(result.report);
+      setLastCommand(result.command || []);
       setLastUpdated(new Date());
-      setStatus(`${preset.name} completed. Dashboard refreshed from API response.`);
+      setActiveJobId(job.id);
+      setStatus(`${file?.name || preset.name} completed. ${formatNumber(packets.total_packets)} read, ${formatNumber(packets.skipped_packets)} skipped.`);
     } catch (error) {
-      setStatus(`Could not run analysis: ${error.message}. Make sure Spring Boot is running on port 8080.`);
+      setStatus(`Analysis failed. ${error.message} The previous report is still displayed.`);
     } finally {
       setIsRunning(false);
     }
+  }
+
+  function uploadPcap(event) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (file) runPreset(activePreset || analysisPresets[0], file);
   }
 
   return React.createElement(
@@ -266,7 +295,7 @@ function App() {
           "label",
           { className: "file-label" },
           "Upload JSON Report",
-          React.createElement("input", { type: "file", accept: ".json,application/json", onChange: handleFile })
+          React.createElement("input", { type: "file", accept: ".json,application/json", onChange: handleFile, disabled: isRunning })
         ),
         React.createElement(
           "button",
@@ -278,11 +307,16 @@ function App() {
           },
           isRunning ? "Running Analysis..." : "Run Strict Demo"
         ),
-        React.createElement("div", { className: "status" }, status)
+        React.createElement("div", { className: "status", role: "status" }, status)
         ,
         lastUpdated
           ? React.createElement("div", { className: "status timestamp" }, `Last update: ${lastUpdated.toLocaleTimeString()}`)
           : null
+        , React.createElement("label", { className: "file-label" }, "Analyze Ethernet PCAP", React.createElement("input", { type: "file", accept: ".pcap", onChange: uploadPcap, disabled: isRunning }))
+        , isRunning ? React.createElement("progress", { "aria-label": "Analysis in progress" }) : null
+        , activeJobId && !isRunning ? React.createElement("div", { className: "job-downloads" },
+            React.createElement("a", { href: `${API_BASE_URL}/jobs/${activeJobId}/report` }, "Download JSON report"),
+            React.createElement("a", { href: `${API_BASE_URL}/jobs/${activeJobId}/pcap` }, "Download filtered PCAP")) : null
       )
     ),
 
@@ -372,7 +406,7 @@ function App() {
       React.createElement(StatCard, {
         title: "Blocked",
         value: formatNumber(report.filtering_statistics?.dropped_packets),
-        sub: `${formatPercent(report.filtering_statistics?.drop_rate_percent)} drop rate`,
+        sub: `${formatPercent(report.filtering_statistics?.drop_rate_percent)} of processed packets`,
       }),
       React.createElement(StatCard, {
         title: "Connections",
@@ -448,6 +482,10 @@ function App() {
             ["Output PCAP", report.output_file || "-"],
             ["TCP packets", formatNumber(report.packet_statistics?.tcp_packets)],
             ["UDP packets", formatNumber(report.packet_statistics?.udp_packets)],
+            ["Processed", formatNumber(report.packet_statistics?.processed_packets ?? report.thread_statistics?.fast_path_processed)],
+            ["Skipped", report.packet_statistics?.skipped_packets == null ? "—" : formatNumber(report.packet_statistics.skipped_packets)],
+            ["Unsupported", formatNumber(report.packet_statistics?.other_packets)],
+            ["Malformed or incomplete", report.packet_statistics?.malformed_packets == null ? "—" : formatNumber(report.packet_statistics.malformed_packets)],
             ["Unidentified connections", formatNumber(report.classification?.unidentified_connections)],
           ],
         })

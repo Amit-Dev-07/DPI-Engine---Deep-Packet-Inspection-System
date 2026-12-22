@@ -1,6 +1,8 @@
 #include "pcap_reader.h"
 #include <iostream>
-#include <cstring>
+
+static_assert(sizeof(PacketAnalyzer::PcapGlobalHeader) == 24);
+static_assert(sizeof(PacketAnalyzer::PcapPacketHeader) == 16);
 
 namespace PacketAnalyzer {
 
@@ -12,42 +14,41 @@ PcapReader::~PcapReader() {
     close();
 }
 
-bool PcapReader::open(const std::string& filename) {
-    // Close any previously opened file
+bool PcapReader::fail(const char* message) {
+    failed_ = true;
     close();
-    
-    // Open in binary mode - this is crucial for reading raw bytes
+    std::cerr << "[PCAP_ERROR] " << message << std::endl;
+    return false;
+}
+
+bool PcapReader::open(const std::string& filename) {
+    close();
+    failed_ = false;
     file_.open(filename, std::ios::binary);
-    if (!file_.is_open()) {
-        std::cerr << "Error: Could not open file: " << filename << std::endl;
-        return false;
+    if (!file_) return fail("Cannot open the input capture.");
+    if (!file_.read(reinterpret_cast<char*>(&global_header_), sizeof(global_header_))) {
+        return fail("Incomplete PCAP global header.");
     }
-    
-    // Read the global header (first 24 bytes of the file)
-    file_.read(reinterpret_cast<char*>(&global_header_), sizeof(PcapGlobalHeader));
-    if (!file_.good()) {
-        std::cerr << "Error: Could not read PCAP global header" << std::endl;
-        close();
-        return false;
+
+    const auto magic = global_header_.magic_number;
+    if (magic != PCAP_MAGIC_NATIVE && magic != PCAP_MAGIC_SWAPPED) {
+        return fail("Expected classic PCAP with microsecond timestamps.");
     }
-    
-    // Check the magic number to determine byte order
-    if (global_header_.magic_number == PCAP_MAGIC_NATIVE) {
-        needs_byte_swap_ = false;
-    } else if (global_header_.magic_number == PCAP_MAGIC_SWAPPED) {
-        needs_byte_swap_ = true;
-        // Swap the header fields we've already read
-        global_header_.version_major = maybeSwap16(global_header_.version_major);
-        global_header_.version_minor = maybeSwap16(global_header_.version_minor);
-        global_header_.snaplen = maybeSwap32(global_header_.snaplen);
-        global_header_.network = maybeSwap32(global_header_.network);
-    } else {
-        std::cerr << "Error: Invalid PCAP magic number: 0x" 
-                  << std::hex << global_header_.magic_number << std::dec << std::endl;
-        close();
-        return false;
+    needs_byte_swap_ = magic == PCAP_MAGIC_SWAPPED;
+    global_header_.magic_number = PCAP_MAGIC_NATIVE;
+    global_header_.version_major = maybeSwap16(global_header_.version_major);
+    global_header_.version_minor = maybeSwap16(global_header_.version_minor);
+    global_header_.snaplen = maybeSwap32(global_header_.snaplen);
+    global_header_.network = maybeSwap32(global_header_.network);
+    global_header_.thiszone = 0;
+    global_header_.sigfigs = 0;
+
+    if (global_header_.version_major != 2 || global_header_.version_minor != 4) {
+        return fail("Only PCAP version 2.4 is supported.");
     }
-    
+    if (!global_header_.snaplen) return fail("PCAP snapshot length must be positive.");
+    if (global_header_.network != 1) return fail("Only Ethernet captures are supported.");
+
     std::cout << "Opened PCAP file: " << filename << std::endl;
     std::cout << "  Version: " << global_header_.version_major << "." 
               << global_header_.version_minor << std::endl;
@@ -66,17 +67,14 @@ void PcapReader::close() {
 }
 
 bool PcapReader::readNextPacket(RawPacket& packet) {
-    if (!file_.is_open()) {
-        return false;
+    if (!file_.is_open()) return fail("Capture is not open.");
+    file_.read(reinterpret_cast<char*>(&packet.header), sizeof(packet.header));
+    if (!file_) {
+        if (file_.bad()) return fail("Could not read the capture.");
+        if (file_.eof() && file_.gcount() == 0) return false;
+        return fail("Truncated PCAP packet header.");
     }
-    
-    // Read the packet header (16 bytes)
-    file_.read(reinterpret_cast<char*>(&packet.header), sizeof(PcapPacketHeader));
-    if (!file_.good()) {
-        // End of file or error
-        return false;
-    }
-    
+
     // Swap bytes if needed
     if (needs_byte_swap_) {
         packet.header.ts_sec = maybeSwap32(packet.header.ts_sec);
@@ -85,21 +83,17 @@ bool PcapReader::readNextPacket(RawPacket& packet) {
         packet.header.orig_len = maybeSwap32(packet.header.orig_len);
     }
     
-    // Sanity check on packet length
-    if (packet.header.incl_len > global_header_.snaplen || 
-        packet.header.incl_len > 65535) {
-        std::cerr << "Error: Invalid packet length: " << packet.header.incl_len << std::endl;
-        return false;
+    const auto length = packet.header.incl_len;
+    if (packet.header.ts_usec >= 1000000) return fail("Invalid PCAP timestamp.");
+    if (length == 0 || length > global_header_.snaplen || length > packet.header.orig_len ||
+        length > 65535) {
+        return fail("Invalid or unsupported PCAP packet length.");
     }
-    
-    // Read the packet data
-    packet.data.resize(packet.header.incl_len);
-    file_.read(reinterpret_cast<char*>(packet.data.data()), packet.header.incl_len);
-    if (!file_.good()) {
-        std::cerr << "Error: Could not read packet data" << std::endl;
-        return false;
+    packet.data.resize(length);
+    if (!file_.read(reinterpret_cast<char*>(packet.data.data()), length)) {
+        return fail("Truncated PCAP packet data.");
     }
-    
+
     return true;
 }
 
