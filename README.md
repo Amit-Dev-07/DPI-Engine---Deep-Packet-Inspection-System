@@ -1,5 +1,13 @@
 # DPI Engine - Deep Packet Inspection System
 
+For the dashboard, Spring Boot API and PostgreSQL, see the [Docker and Render deployment guide](DOCKER_DEPLOYMENT.md).
+The commands below build and run the standalone C++ engine.
+
+The dashboard can display sample data without a key. Before starting the API, configure
+[`ANALYZER_API_KEYS`](backend/spring-api/README.md#api-access) for authenticated jobs and downloads.
+Use [custom blocking rules and analysis history](frontend/dashboard/README.md#custom-rules-and-history)
+to filter a sample or uploaded PCAP, find retained results and reuse settings.
+
 
 This document explains the DPI Engine project, from basic networking concepts to the complete packet-processing architecture. It covers how packets move through the system, how applications are classified, how blocking rules are applied, and how to build and test the project.
 
@@ -952,11 +960,11 @@ Basic usage:
 With blocking:
 
 ```powershell
-.\dpi_engine.exe test_dpi.pcap output.pcap --block-app YouTube --block-app TikTok --block-ip 192.168.1.50 --block-domain facebook
+.\dpi_engine.exe test_dpi.pcap output.pcap --block-app YouTube --block-app TikTok --block-ip 192.168.1.50 --block-domain "*.facebook.com"
 ```
 
 ```bash
-./dpi_engine test_dpi.pcap output.pcap --block-app YouTube --block-app TikTok --block-ip 192.168.1.50 --block-domain facebook
+./dpi_engine test_dpi.pcap output.pcap --block-app YouTube --block-app TikTok --block-ip 192.168.1.50 --block-domain "*.facebook.com"
 ```
 
 Run from the CMake build output:
@@ -988,13 +996,13 @@ The analyzer can export a dashboard-ready JSON report with `--json-report`.
 Windows PowerShell:
 
 ```powershell
-.\dpi_engine.exe test_dpi.pcap output.pcap --block-app YouTube --block-app TikTok --block-ip 192.168.1.50 --block-domain facebook --json-report frontend\dashboard\report.json
+.\dpi_engine.exe test_dpi.pcap output.pcap --block-app YouTube --block-app TikTok --block-ip 192.168.1.50 --block-domain "*.facebook.com" --json-report frontend\dashboard\report.json
 ```
 
 macOS/Linux:
 
 ```bash
-./dpi_engine test_dpi.pcap output.pcap --block-app YouTube --block-app TikTok --block-ip 192.168.1.50 --block-domain facebook --json-report frontend/dashboard/report.json
+./dpi_engine test_dpi.pcap output.pcap --block-app YouTube --block-app TikTok --block-ip 192.168.1.50 --block-domain "*.facebook.com" --json-report frontend/dashboard/report.json
 ```
 
 Open the React dashboard from `frontend/dashboard`:
@@ -1048,7 +1056,24 @@ Unsupported frames (including IPv6, ARP and fragmented IPv4) count as other.
 Incomplete or malformed Ethernet, IPv4, TCP or UDP headers count as malformed.
 Skipped packets are excluded from the filtered output. The drop rate is the percentage
 of processed packets blocked by rules, or zero when no packets were processed.
-Progress reports records read, including skipped frames.
+
+### Processing progress and worker utilization
+
+The API starts the engine with `--progress-json`. This adds a validation and
+counting pass because classic PCAP files have no record count. The engine
+reuses one packet buffer during that pass. Each subsequent record counts once
+when written, dropped or skipped, even if record sizes differ. Reaching the end
+of the input alone does not mean the worker and writer queues are empty.
+
+The CLI emits `[PROGRESS]` JSON lines to stderr at startup, about every 250 ms
+during processing and after the queues drain. Without the flag, the existing
+`[PROGRESS_PACKETS]` lines still indicate records read. Final JSON reports
+include `thread_statistics.workers` in either mode. Each load balancer and
+fast-path worker reports its ID, packet count and cumulative busy nanoseconds.
+See [dashboard measurements](frontend/dashboard/README.md#worker-utilization).
+
+Rebuild the native executable together with the API when upgrading. Docker
+builds both from source. The database upgrade runs on Spring Boot startup.
 
 ### Sample Output
 

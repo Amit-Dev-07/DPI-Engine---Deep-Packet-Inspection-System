@@ -2,6 +2,7 @@
 #include <sstream>
 #include <iostream>
 #include <algorithm>
+#include <cctype>
 #include <mutex>
 
 namespace DPI {
@@ -102,13 +103,19 @@ std::vector<AppType> RuleManager::getBlockedApps() const {
 // Domain Blocking
 // ============================================================================
 
+static std::string lowerDomain(std::string domain) {
+    std::transform(domain.begin(), domain.end(), domain.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    return domain;
+}
+
 void RuleManager::blockDomain(const std::string& domain) {
     std::lock_guard<std::mutex> lock(domain_mutex_);
     
     if (domain.find('*') != std::string::npos) {
         domain_patterns_.push_back(domain);
     } else {
-        blocked_domains_.insert(domain);
+        blocked_domains_.insert(lowerDomain(domain));
     }
     
     std::cout << "[RuleManager] Blocked domain: " << domain << std::endl;
@@ -123,7 +130,7 @@ void RuleManager::unblockDomain(const std::string& domain) {
             domain_patterns_.erase(it);
         }
     } else {
-        blocked_domains_.erase(domain);
+        blocked_domains_.erase(lowerDomain(domain));
     }
     
     std::cout << "[RuleManager] Unblocked domain: " << domain << std::endl;
@@ -153,15 +160,12 @@ bool RuleManager::isDomainBlocked(const std::string& domain) const {
     std::lock_guard<std::mutex> lock(domain_mutex_);
     
     // Check exact match
-    if (blocked_domains_.count(domain) > 0) {
+    const auto lower_domain = lowerDomain(domain);
+    if (blocked_domains_.count(lower_domain) > 0) {
         return true;
     }
     
     // Check patterns
-    std::string lower_domain = domain;
-    std::transform(lower_domain.begin(), lower_domain.end(), lower_domain.begin(),
-                   [](unsigned char c) { return std::tolower(c); });
-    
     for (const auto& pattern : domain_patterns_) {
         std::string lower_pattern = pattern;
         std::transform(lower_pattern.begin(), lower_pattern.end(), lower_pattern.begin(),

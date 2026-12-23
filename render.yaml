@@ -1,9 +1,40 @@
+# Paid single-instance deployment. Review costs before syncing.
 services:
   - type: web
     name: packet-analyzer
     runtime: docker
-    plan: free
+    region: oregon
+    plan: 0.5c-512mb
+    numInstances: 1
     dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/ready
+    disk:
+      name: analyzer-files
+      mountPath: /app/runtime
+      sizeGB: 5
     envVars:
-      - key: SPRING_PROFILES_ACTIVE
-        value: docker
+      - key: ANALYZER_API_KEYS
+        sync: false
+      - key: DATABASE_URL
+        fromDatabase:
+          name: packet-analyzer-db
+          property: connectionString
+      - key: DATABASE_USERNAME
+        fromDatabase:
+          name: packet-analyzer-db
+          property: user
+      - key: DATABASE_PASSWORD
+        fromDatabase:
+          name: packet-analyzer-db
+          property: password
+
+databases:
+  - name: packet-analyzer-db
+    region: oregon
+    plan: 0.1c-256mb
+    postgresMajorVersion: "16"
+    databaseName: packet_analyzer
+    user: analyzer
+    diskSizeGB: 1
+    ipAllowList: []

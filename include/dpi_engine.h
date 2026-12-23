@@ -59,6 +59,7 @@ public:
         size_t queue_size = 10000;
         std::string rules_file;
         bool verbose = false;
+        bool progress_json = false;
     };
     
     DPIEngine(const Config& config);
@@ -154,6 +155,10 @@ private:
     
     // Statistics
     DPIStats stats_;
+    std::chrono::steady_clock::time_point processing_started_;
+    std::string final_workers_;
+    std::string workerSnapshot() const;
+    void emitProgress(uint64_t total) const;
     
     // Control
     std::atomic<bool> running_{false};

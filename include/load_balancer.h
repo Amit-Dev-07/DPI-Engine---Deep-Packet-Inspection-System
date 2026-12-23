@@ -63,6 +63,10 @@ public:
     };
     
     LBStats getStats() const;
+
+    // These counters are safe to sample while per_fp_counts_ is being updated.
+    uint64_t completedPackets() const { return packets_dispatched_.load(); }
+    uint64_t busyNanos() const { return busy_ns_.load(); }
     
     // Get LB ID
     int getId() const { return lb_id_; }
@@ -84,6 +88,7 @@ private:
     // Statistics
     std::atomic<uint64_t> packets_received_{0};
     std::atomic<uint64_t> packets_dispatched_{0};
+    std::atomic<uint64_t> busy_ns_{0};
     std::vector<uint64_t> per_fp_counts_;  // Not shared, so no atomics needed
     
     // Thread control

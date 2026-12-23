@@ -28,6 +28,7 @@ class AnalysisJobPostgresEndToEndTest {
     @Container
     static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine");
 
+    private final String token = UUID.randomUUID().toString();
     private final HttpClient client = HttpClient.newHttpClient();
 
     @Test
@@ -74,7 +75,7 @@ class AnalysisJobPostgresEndToEndTest {
     private ConfigurableApplicationContext start(Path root, String executable) {
         return new SpringApplicationBuilder(PacketAnalyzerApplication.class)
                 .web(WebApplicationType.SERVLET)
-                .run("--server.port=0", "--spring.datasource.url=" + POSTGRES.getJdbcUrl(),
+                .run("--packet.security.keys=test:run:" + token, "--server.port=0", "--spring.datasource.url=" + POSTGRES.getJdbcUrl(),
                         "--spring.datasource.username=" + POSTGRES.getUsername(),
                         "--spring.datasource.password=" + POSTGRES.getPassword(),
                         "--spring.sql.init.mode=always", "--packet.analyzer.project-root=" + root,
@@ -101,6 +102,7 @@ class AnalysisJobPostgresEndToEndTest {
         System.arraycopy(file, 0, body, prefix.length, file.length);
         System.arraycopy(suffix, 0, body, prefix.length + file.length, suffix.length);
         HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/api/jobs"))
+                .header("Authorization", "Bearer " + token)
                 .header("Content-Type", "multipart/form-data; boundary=" + boundary)
                 .POST(HttpRequest.BodyPublishers.ofByteArray(body)).build();
         return client.send(request, HttpResponse.BodyHandlers.ofString());
@@ -113,17 +115,17 @@ class AnalysisJobPostgresEndToEndTest {
             assertEquals(200, response.statusCode(), response.body());
             JsonJob job = JsonJob.parse(response.body());
             if ("COMPLETED".equals(job.status) || "FAILED".equals(job.status)) return job;
-            Thread.sleep(250);
+            Thread.sleep(1000);
         }
         throw new AssertionError("Analysis job did not finish within five minutes");
     }
 
     private HttpResponse<String> get(String url) throws Exception {
-        return client.send(HttpRequest.newBuilder(URI.create(url)).GET().build(), HttpResponse.BodyHandlers.ofString());
+        return client.send(HttpRequest.newBuilder(URI.create(url)).header("Authorization", "Bearer " + token).GET().build(), HttpResponse.BodyHandlers.ofString());
     }
 
     private HttpResponse<byte[]> getBytes(String url) throws Exception {
-        return client.send(HttpRequest.newBuilder(URI.create(url)).GET().build(), HttpResponse.BodyHandlers.ofByteArray());
+        return client.send(HttpRequest.newBuilder(URI.create(url)).header("Authorization", "Bearer " + token).GET().build(), HttpResponse.BodyHandlers.ofByteArray());
     }
 
     private String mapperId(String body) throws Exception {

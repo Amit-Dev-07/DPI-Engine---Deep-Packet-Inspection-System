@@ -55,6 +55,7 @@ void LoadBalancer::run() {
             continue;  // Timeout or shutdown
         }
         
+        const auto started = std::chrono::steady_clock::now();
         packets_received_++;
         
         // Select target FP based on five-tuple hash
@@ -63,8 +64,10 @@ void LoadBalancer::run() {
         // Push to selected FP's queue
         fp_queues_[fp_index]->push(std::move(*job_opt));
         
-        packets_dispatched_++;
         per_fp_counts_[fp_index]++;
+        busy_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - started).count();
+        ++packets_dispatched_;
     }
 }
 

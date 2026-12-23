@@ -105,7 +105,7 @@ void FastPathProcessor::run() {
             continue;
         }
         
-        packets_processed_++;
+        const auto started = std::chrono::steady_clock::now();
         
         // Process the packet
         PacketAction action = processPacket(*job_opt);
@@ -121,6 +121,9 @@ void FastPathProcessor::run() {
         } else {
             packets_forwarded_++;
         }
+        busy_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - started).count();
+        ++packets_processed_;
     }
 }
 

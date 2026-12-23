@@ -1,58 +1,36 @@
-# Multi-stage Docker build for Packet Analyzer.
-#
-# The final container runs one Spring Boot web service that:
-# - serves the React dashboard from /
-# - exposes the REST API under /api
-# - executes the compiled C++ dpi_engine binary inside the same container
-
 FROM ubuntu:22.04 AS cpp-build
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    cmake \
-    g++ \
-    make \
+RUN apt-get update && apt-get install -y --no-install-recommends cmake g++ make \
     && rm -rf /var/lib/apt/lists/*
-
 WORKDIR /workspace
-
 COPY CMakeLists.txt ./
 COPY include ./include
 COPY src ./src
-COPY tests ./tests
-
-RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-RUN cmake --build build --target dpi_engine --config Release
-
+RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+    && cmake --build build --target dpi_engine --parallel 2
 
 FROM maven:3.9-eclipse-temurin-17 AS java-build
-
 WORKDIR /workspace
-
 COPY backend/spring-api/pom.xml ./
-COPY backend/spring-api/src ./src
-COPY frontend/dashboard ./frontend-dashboard
-
-# Package the dashboard as Spring Boot static content.
-RUN mkdir -p src/main/resources/static
-RUN cp -r frontend-dashboard/* src/main/resources/static/
-RUN mvn -q -DskipTests package
-
+COPY backend/spring-api/src/main ./src/main
+COPY frontend/dashboard/index.html frontend/dashboard/app.js frontend/dashboard/styles.css ./src/main/resources/static/
+RUN mvn -B -q -DskipTests package
 
 FROM eclipse-temurin:17-jre-jammy
-
 WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends curl libstdc++6 \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 analyzer \
+    && useradd --uid 10001 --gid analyzer --no-create-home --shell /usr/sbin/nologin analyzer \
+    && install -d -m 0700 -o analyzer -g analyzer /app/runtime
 
 COPY --from=cpp-build /workspace/build/dpi_engine ./dpi_engine
-COPY --from=java-build /workspace/target/spring-api-1.0.0.jar ./app.jar
-COPY test_dpi.pcap ./test_dpi.pcap
+COPY --from=java-build /workspace/target/spring-api-*.jar ./app.jar
+COPY test_dpi.pcap docker/start.sh ./
+RUN chmod 0555 dpi_engine && chmod 0444 app.jar test_dpi.pcap start.sh
 
-RUN mkdir -p /app/frontend/dashboard /tmp/packet-analyzer
-RUN chmod +x /app/dpi_engine
-
-ENV SPRING_PROFILES_ACTIVE=docker
-ENV PORT=8080
-
+ENV SPRING_PROFILES_ACTIVE=docker PORT=8080
+USER 10001:10001
 EXPOSE 8080
-
-CMD ["java", "-jar", "app.jar"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 \
+    CMD curl --noproxy '*' -fsS --max-time 4 "http://127.0.0.1:${PORT}/api/ready" || exit 1
+ENTRYPOINT ["/bin/sh", "/app/start.sh"]

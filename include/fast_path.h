@@ -69,6 +69,10 @@ public:
     };
     
     FPStats getStats() const;
+
+    // Live reporting must not traverse the worker-owned connection table.
+    uint64_t completedPackets() const { return packets_processed_.load(); }
+    uint64_t busyNanos() const { return busy_ns_.load(); }
     
     // Get FP ID
     int getId() const { return fp_id_; }
@@ -93,6 +97,7 @@ private:
     
     // Statistics
     std::atomic<uint64_t> packets_processed_{0};
+    std::atomic<uint64_t> busy_ns_{0};
     std::atomic<uint64_t> packets_forwarded_{0};
     std::atomic<uint64_t> packets_dropped_{0};
     std::atomic<uint64_t> sni_extractions_{0};

@@ -5,6 +5,7 @@
 #include <sstream>
 #include <iomanip>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -220,6 +221,39 @@ void DPIEngine::waitForCompletion() {
     processing_complete_ = true;
 }
 
+std::string DPIEngine::workerSnapshot() const {
+    std::ostringstream out;
+    auto append = [&](const auto& worker) {
+        out << "{\"id\":" << worker.getId()
+            << ",\"packets\":" << worker.completedPackets()
+            << ",\"busy_ns\":" << worker.busyNanos() << "}";
+    };
+    out << "{\"load_balancers\":[";
+    for (int i = 0; i < lb_manager_->getNumLBs(); ++i) {
+        if (i) out << ',';
+        append(lb_manager_->getLB(i));
+    }
+    out << "],\"fast_paths\":[";
+    for (int i = 0; i < fp_manager_->getNumFPs(); ++i) {
+        if (i) out << ',';
+        append(fp_manager_->getFP(i));
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - processing_started_;
+    out << "],\"elapsed_ns\":"
+        << std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() << "}";
+    return out.str();
+}
+
+void DPIEngine::emitProgress(uint64_t total) const {
+    // A record is settled only once it has been skipped, dropped or written.
+    const uint64_t skipped = stats_.skippedPackets();
+    const uint64_t done = skipped + stats_.dropped_packets.load() + stats_.forwarded_packets.load();
+    std::ostringstream line;
+    line << "[PROGRESS] {\"total\":" << total << ",\"done\":" << done
+         << ",\"skipped\":" << skipped << ",\"workers\":" << workerSnapshot() << "}\n";
+    std::cerr << line.str();
+}
+
 bool DPIEngine::processFile(const std::string& input_file,
                             const std::string& output_file) {
     
@@ -235,6 +269,15 @@ bool DPIEngine::processFile(const std::string& input_file,
     
     PacketAnalyzer::PcapReader reader;
     if (!reader.open(input_file)) return false;
+
+    // Classic PCAP stores lengths, not a packet count. Reuse the validated
+    // reader and one buffer so variable-sized packets have equal weight.
+    uint64_t expected = 0;
+    if (config_.progress_json) {
+        PacketAnalyzer::RawPacket packet;
+        while (reader.readNextPacket(packet)) ++expected;
+        if (reader.hasError() || !reader.open(input_file)) return false;
+    }
 
     std::error_code error;
     if (std::filesystem::equivalent(input_file, output_file, error)) {
@@ -253,7 +296,21 @@ bool DPIEngine::processFile(const std::string& input_file,
         return false;
     }
 
+    processing_started_ = std::chrono::steady_clock::now();
     start();
+    std::mutex monitor_mutex;
+    std::condition_variable wake;
+    bool finished = false;
+    std::thread monitor;
+    if (config_.progress_json) {
+        emitProgress(expected);
+        monitor = std::thread([&] {
+            std::unique_lock<std::mutex> lock(monitor_mutex);
+            while (!wake.wait_for(lock, std::chrono::milliseconds(250), [&] { return finished; })) {
+                emitProgress(expected);
+            }
+        });
+    }
     reader_thread_ = std::thread(&DPIEngine::readerThreadFunc, this, std::ref(reader));
 
     // Wait for completion
@@ -261,6 +318,16 @@ bool DPIEngine::processFile(const std::string& input_file,
     
     // Stop all threads after the reader is done; each stage drains its queue.
     stop();
+    if (monitor.joinable()) {
+        {
+            std::lock_guard<std::mutex> lock(monitor_mutex);
+            finished = true;
+        }
+        wake.notify_one();
+        monitor.join();
+        emitProgress(expected);
+    }
+    final_workers_ = workerSnapshot();
     
     output_file_.close();
     if (reader.hasError()) return false;
@@ -268,7 +335,8 @@ bool DPIEngine::processFile(const std::string& input_file,
         std::cerr << "[PCAP_ERROR] Could not finish writing the output PCAP.\n";
         return false;
     }
-    if (stats_.total_packets != stats_.processedPackets() + stats_.skippedPackets() ||
+    if ((config_.progress_json && expected != stats_.total_packets) ||
+        stats_.total_packets != stats_.processedPackets() + stats_.skippedPackets() ||
         stats_.processedPackets() != stats_.forwarded_packets + stats_.dropped_packets) {
         std::cerr << "[PCAP_ERROR] Packet totals did not reconcile after queue shutdown.\n";
         return false;
@@ -293,7 +361,7 @@ void DPIEngine::readerThreadFunc(PacketAnalyzer::PcapReader& reader) {
     while (reader.readNextPacket(raw)) {
         const uint64_t packet_id = ++stats_.total_packets;
         stats_.total_bytes += raw.data.size();
-        if (packet_id % 1000 == 0) {
+        if (!config_.progress_json && packet_id % 1000 == 0) {
             std::cout << "[PROGRESS_PACKETS] " << packet_id << '\n' << std::flush;
         }
 
@@ -318,7 +386,9 @@ void DPIEngine::readerThreadFunc(PacketAnalyzer::PcapReader& reader) {
         lb.getInputQueue().push(std::move(job));
     }
     
-    std::cout << "[PROGRESS_PACKETS] " << stats_.total_packets.load() << '\n' << std::flush;
+    if (!config_.progress_json) {
+        std::cout << "[PROGRESS_PACKETS] " << stats_.total_packets.load() << '\n' << std::flush;
+    }
 }
 
 PacketJob DPIEngine::createPacketJob(const PacketAnalyzer::RawPacket& raw,
@@ -629,7 +699,8 @@ bool DPIEngine::saveJsonReport(const std::string& filename,
     file << "    \"fast_path_processed\": " << fp_stats.total_processed << ",\n";
     file << "    \"fast_path_forwarded\": " << fp_stats.total_forwarded << ",\n";
     file << "    \"fast_path_dropped\": " << fp_stats.total_dropped << ",\n";
-    file << "    \"active_connections\": " << fp_stats.total_connections << "\n";
+    file << "    \"active_connections\": " << fp_stats.total_connections << ",\n";
+    file << "    \"workers\": " << (final_workers_.empty() ? "null" : final_workers_) << "\n";
     file << "  },\n";
     file << "  \"classification\": {\n";
     file << "    \"total_connections\": " << classification.total_connections << ",\n";

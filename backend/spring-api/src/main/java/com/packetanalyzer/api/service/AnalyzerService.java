@@ -8,136 +8,235 @@ import jakarta.annotation.PreDestroy;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
-import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.StatementCallback;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
 
 @Service
 public class AnalyzerService {
+    private static final Logger log = LoggerFactory.getLogger(AnalyzerService.class);
+    private final JobStore jobs;
     private final ObjectMapper mapper;
     private final JdbcTemplate jdbc;
     private final Path root;
-    private final String executable;
+    private final Path executable;
     private final String samplePcap;
     private final int maxUploadBytes;
-    private final int maxConcurrent;
+    private final Semaphore slots;
     private final long retentionHours;
-    private final ThreadPoolExecutor executor;
+    private final long staleSeconds;
+    private final ExecutorService executor;
 
-    public AnalyzerService(ObjectMapper mapper, JdbcTemplate jdbc,
+    public AnalyzerService(ObjectMapper mapper, JdbcTemplate jdbc, JobStore jobs,
             @Value("${packet.analyzer.project-root}") String root,
             @Value("${packet.analyzer.executable}") String executable,
             @Value("${packet.analyzer.input-pcap}") String samplePcap,
             @Value("${packet.analyzer.max-upload-bytes:52428800}") int maxUploadBytes,
             @Value("${packet.analyzer.max-concurrent-jobs:2}") int maxConcurrent,
             @Value("${packet.analyzer.retention-hours:24}") long retentionHours,
-            @Value("${packet.analyzer.max-queued-jobs:8}") int maxQueued) {
+            @Value("${packet.analyzer.stale-seconds:120}") long staleSeconds) {
+        if (retentionHours < 1 || staleSeconds < 10) throw new IllegalArgumentException("Invalid job time limits");
+        this.jobs = jobs;
         this.mapper = mapper;
         this.jdbc = jdbc;
         this.root = Path.of(root).toAbsolutePath().normalize();
-        this.executable = executable;
+        this.executable = this.root.resolve(executable).normalize();
         this.samplePcap = samplePcap;
         this.maxUploadBytes = maxUploadBytes;
-        this.maxConcurrent = maxConcurrent;
+        this.slots = new Semaphore(maxConcurrent);
+        this.staleSeconds = staleSeconds;
         this.retentionHours = retentionHours;
-        this.executor = new ThreadPoolExecutor(maxConcurrent, maxConcurrent, 0L, TimeUnit.MILLISECONDS,
-                new ArrayBlockingQueue<>(maxQueued), new ThreadPoolExecutor.AbortPolicy());
+        this.executor = Executors.newFixedThreadPool(maxConcurrent);
     }
 
-    public JobView submit(AnalysisRequest request, MultipartFile upload) throws IOException {
+    public boolean isReady() {
+        Path sample = root.resolve(samplePcap).normalize();
+        if (!Files.isRegularFile(executable) || !Files.isExecutable(executable)
+                || !Files.isRegularFile(sample) || !Files.isReadable(sample)) {
+            log.warn("Readiness failed: analyzer executable or sample capture is unavailable");
+            return false;
+        }
+        try {
+            jdbc.execute((StatementCallback<Void>) statement -> {
+                statement.setQueryTimeout(1);
+                statement.execute("SELECT owner_id, uploaded, heartbeat_at, telemetry FROM analysis_jobs LIMIT 0");
+                return null;
+            });
+            Path jobsDir = Files.createDirectories(root.resolve("runtime/jobs"));
+            Path probe = Files.createTempFile(jobsDir, ".ready-", ".tmp");
+            try {
+                Files.write(probe, new byte[] {1});
+            } finally {
+                Files.deleteIfExists(probe);
+            }
+            return true;
+        } catch (DataAccessException ex) {
+            log.warn("Readiness failed: job database unavailable");
+        } catch (IOException ex) {
+            log.warn("Readiness failed: job storage unavailable");
+        }
+        return false;
+    }
+
+    public JobView submit(AnalysisRequest request, MultipartFile upload, String owner) throws IOException {
+        request.normalizeRules();
         String inputName = upload == null ? samplePcap : validateUpload(upload);
         String requestJson = mapper.writeValueAsString(request);
         String id = UUID.randomUUID().toString();
         Path dir = jobDirectory(id);
-        Files.createDirectories(dir);
+        Files.createDirectories(dir.getParent());
+        Files.createDirectory(dir);
         boolean uploaded = upload != null;
         try {
             if (uploaded) upload.transferTo(dir.resolve("input.pcap").toFile());
-            jdbc.update("INSERT INTO analysis_jobs(id,status,progress,stage,request_json,input_filename,created_at) VALUES(?,?,?,?,?,?,?)",
-                    id, "QUEUED", 0, "Queued", requestJson, inputName, Timestamp.from(Instant.now()));
+            jobs.enqueue(id, requestJson, inputName, uploaded, owner);
         } catch (IOException | RuntimeException ex) {
-            deleteTree(dir);
+            removeJobFiles(dir);
             throw ex;
         }
-        try {
-            executor.execute(() -> executeJob(id, request, uploaded));
-        } catch (java.util.concurrent.RejectedExecutionException ex) {
-            jdbc.update("UPDATE analysis_jobs SET status='FAILED',stage='Queue full',error_message=?,completed_at=? WHERE id=?",
-                    "Analysis queue is full; retry later", Timestamp.from(Instant.now()), id);
-            deleteTree(dir);
-            throw new IllegalStateException("Analysis queue is full; retry later");
-        }
-        return getJob(id);
+        return getJob(id, owner);
     }
 
-    public JobView getJob(String id) {
-        List<JobView> rows = jdbc.query("SELECT id,status,progress,packets_processed,stage,error_message,response_json,input_filename,created_at,started_at,completed_at FROM analysis_jobs WHERE id=?",
+    @Scheduled(fixedDelayString = "${packet.analyzer.dispatch-interval-ms:1000}")
+    public void dispatch() {
+        while (!executor.isShutdown() && slots.tryAcquire()) {
+            boolean handedOff = false;
+            try {
+                var next = jobs.claim();
+                if (next.isEmpty()) return;
+                JobStore.Work work = next.get();
+                executor.execute(() -> {
+                    try { executeJob(work); }
+                    finally { slots.release(); }
+                });
+                handedOff = true;
+            } finally {
+                if (!handedOff) slots.release();
+            }
+        }
+    }
+
+    @Scheduled(fixedDelayString = "${packet.analyzer.recovery-interval-ms:30000}")
+    public void recoverInterruptedJobs() {
+        int count = jobs.recover(staleSeconds);
+        if (count > 0) log.warn("Marked {} interrupted analyses as failed", count);
+    }
+
+    public record HistoryItem(String id, String inputFilename, boolean uploaded, Instant createdAt,
+            String status, long packetsProcessed, int progress, String error, AnalysisRequest rules) {}
+    public record HistoryPage(List<HistoryItem> items, boolean hasMore) {}
+
+    public HistoryPage history(String owner, String query, String status, int page, int size) {
+        if (page < 0 || size < 1 || size > 50 || query.length() > 255 || query.indexOf('\0') >= 0
+                || !List.of("", "QUEUED", "RUNNING", "COMPLETED", "FAILED").contains(status)) {
+            throw new IllegalArgumentException("Invalid search, status or page. Page sizes must be between 1 and 50.");
+        }
+        // Read one extra summary instead of counting every match or fetching full reports.
+        var rows = jdbc.query("""
+                SELECT id, input_filename, uploaded, created_at, status, packets_processed, progress, error_message, request_json
+                FROM analysis_jobs
+                WHERE owner_id=? AND (?='' OR status=?)
+                  AND (?='' OR strpos(lower(input_filename), lower(?))>0 OR strpos(id, lower(?))>0)
+                ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?
+                """, (rs, n) -> {
+                    try {
+                        return new HistoryItem(rs.getString("id"), rs.getString("input_filename"),
+                                rs.getBoolean("uploaded"), rs.getTimestamp("created_at").toInstant(),
+                                rs.getString("status"), rs.getLong("packets_processed"), rs.getInt("progress"), rs.getString("error_message"),
+                                mapper.readValue(rs.getString("request_json"), AnalysisRequest.class));
+                    } catch (IOException ex) {
+                        throw new IllegalStateException("Failed to read saved analysis settings", ex);
+                    }
+                }, owner, status, status, query, query, query, size + 1, (long) page * size);
+        return new HistoryPage(rows.subList(0, Math.min(rows.size(), size)), rows.size() > size);
+    }
+
+    public JobView getJob(String id, String owner) {
+        List<JobView> rows = jdbc.query("SELECT id,status,progress,packets_processed,stage,error_message,response_json,input_filename,created_at,started_at,completed_at,telemetry FROM analysis_jobs WHERE id=? AND owner_id=?",
                 (rs, n) -> new JobView(rs.getString("id"), rs.getString("status"), rs.getInt("progress"), rs.getLong("packets_processed"), rs.getString("stage"),
                         rs.getString("error_message"), rs.getString("response_json"), rs.getString("input_filename"),
                         rs.getTimestamp("created_at").toInstant(), rs.getTimestamp("started_at") == null ? null : rs.getTimestamp("started_at").toInstant(),
-                        rs.getTimestamp("completed_at") == null ? null : rs.getTimestamp("completed_at").toInstant()), id);
+                        rs.getTimestamp("completed_at") == null ? null : rs.getTimestamp("completed_at").toInstant(),
+                        parseTelemetry(rs.getString("telemetry"))), id, owner);
         return rows.isEmpty() ? null : rows.get(0);
     }
 
-    public Resource resultFile(String id, String name) throws IOException {
-        if (getJob(id) == null) return null;
+    public Resource resultFile(String id, String name, String owner) throws IOException {
+        if (getJob(id, owner) == null) return null;
         Path file = jobDirectory(id).resolve(name).normalize();
         if (!file.startsWith(jobDirectory(id))) throw new IOException("Invalid result path");
         return Files.exists(file) ? new FileSystemResource(file) : null;
     }
 
-    public JsonNode latestReport() throws IOException {
-        Path path = root.resolve("frontend/dashboard/report.json");
-        if (!Files.exists(path)) throw new IOException("JSON report not found");
-        return mapper.readTree(Files.readString(path));
+    public JsonNode latestReport(String owner) throws IOException {
+        var rows = jdbc.queryForList("""
+                SELECT response_json FROM analysis_jobs WHERE owner_id=? AND status='COMPLETED'
+                AND uploaded IS FALSE AND response_json IS NOT NULL
+                ORDER BY completed_at DESC, id DESC LIMIT 1
+                """, String.class, owner);
+        if (rows.isEmpty()) throw new IOException("No completed sample report");
+        return mapper.readTree(rows.get(0)).path("report");
     }
 
-    private void executeJob(String id, AnalysisRequest request, boolean uploaded) {
+    private void executeJob(JobStore.Work work) {
+        String id = work.id();
         Process process = null;
         try {
-            update(id, "RUNNING", 5, "Preparing capture", null, null, true);
+            AnalysisRequest request = mapper.readValue(work.request(), AnalysisRequest.class);
             Path dir = jobDirectory(id);
-            Path input = uploaded ? dir.resolve("input.pcap") : root.resolve(samplePcap).normalize();
+            Path input = work.uploaded() ? dir.resolve("input.pcap") : root.resolve(samplePcap).normalize();
+            if (!Files.isRegularFile(input)) {
+                failJob(id, "The original capture is unavailable. Please resubmit the analysis.");
+                return;
+            }
+            Files.createDirectories(dir);
             Path output = dir.resolve("output.pcap");
             Path report = dir.resolve("report.json");
             Path logPath = dir.resolve("analyzer.log");
+            Path progressPath = dir.resolve("progress.log");
             long size = Files.size(input);
             List<String> cmd = command(request, input, output, report);
-            process = new ProcessBuilder(cmd).directory(root.toFile()).redirectErrorStream(true)
-                    .redirectOutput(logPath.toFile()).start();
+            ProcessBuilder builder = new ProcessBuilder(cmd).directory(root.toFile())
+                    .redirectError(progressPath.toFile()).redirectOutput(logPath.toFile());
+            // The native parser needs no application credentials. Keep Windows DLL lookup working.
+            builder.environment().keySet().removeIf(key -> !key.equalsIgnoreCase("PATH")
+                    && !key.equalsIgnoreCase("SystemRoot") && !key.equalsIgnoreCase("TEMP")
+                    && !key.equalsIgnoreCase("TMP"));
+            process = builder.start();
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(300);
-            while (!process.waitFor(400, TimeUnit.MILLISECONDS)) {
-                if (System.nanoTime() > deadline) {
-                    failJob(id, "Analysis exceeded the 300 second limit.");
+            try (var progress = new ProgressReader(progressPath, mapper)) {
+                while (!process.waitFor(400, TimeUnit.MILLISECONDS)) {
+                    if (System.nanoTime() > deadline) {
+                        failJob(id, "Analysis exceeded the 300 second limit.");
+                        return;
+                    }
+                    if (!jobs.heartbeat(id, progress.poll())) return;
+                }
+                if (!jobs.heartbeat(id, progress.poll())) return;
+                if (process.exitValue() != 0) {
+                    failJob(id, progress.error());
                     return;
                 }
-                updateProgress(id, readProcessedPackets(logPath), "Analyzing " + humanSize(size));
-            }
-            String log = Files.readString(logPath, StandardCharsets.UTF_8);
-            if (process.exitValue() != 0) {
-                updateProgress(id, readProcessedPackets(logPath), "Reading capture");
-                String marker = "[PCAP_ERROR] ";
-                String reason = log.lines().filter(line -> line.startsWith(marker))
-                        .map(line -> line.substring(marker.length())).findFirst()
-                        .orElse("The analyzer could not complete the capture.");
-                failJob(id, reason);
-                return;
             }
             JsonNode reportJson = mapper.readTree(report.toFile());
             if (reportJson == null || !Files.isRegularFile(output) || Files.size(output) < 24) {
@@ -151,14 +250,23 @@ public class AnalyzerService {
                 failJob(id, "The report does not account for the complete input capture.");
                 return;
             }
-            updateProgress(id, total, "Preparing report");
-            AnalysisResponse response = new AnalysisResponse(true, "Analysis completed", cmd, reportJson, log);
-            update(id, "COMPLETED", 100, "Completed", null, mapper.writeValueAsString(response), false);
+            AnalysisResponse response = new AnalysisResponse(true, "Analysis completed", cmd, reportJson, "");
+            JsonNode workers = reportJson.path("thread_statistics").path("workers");
+            long skipped = packets.path("skipped_packets").asLong(-1);
+            if (skipped < 0 || skipped > total
+                    || !validWorkers(workers.path("load_balancers"), request.getLbs(), total - skipped)
+                    || !validWorkers(workers.path("fast_paths"), request.getLbs() * request.getFps(), total - skipped)) {
+                failJob(id, "Worker counts do not reconcile with the capture. Check the analyzer version.");
+                return;
+            }
+            var sample = mapper.createObjectNode().put("done", total).put("total", total).put("skipped", skipped);
+            sample.set("workers", workers);
+            jobs.complete(id, total, mapper.writeValueAsString(response), sample);
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             failJob(id, "Analysis interrupted.");
         } catch (Exception ex) {
-            org.slf4j.LoggerFactory.getLogger(AnalyzerService.class).error("Analysis job {} failed", id, ex);
+            log.error("Analysis job {} failed", id, ex);
             failJob(id, "Unable to run the analyzer or read its output.");
         } finally {
             if (process != null && process.isAlive()) process.destroyForcibly();
@@ -166,27 +274,31 @@ public class AnalyzerService {
     }
 
     private void failJob(String id, String message) {
-        update(id, "FAILED", 0, "Failed", message, null, false);
+        jobs.fail(id, message);
     }
 
-    private long readProcessedPackets(Path log) throws IOException {
-        String content = Files.readString(log, StandardCharsets.UTF_8);
-        int marker = content.lastIndexOf("[PROGRESS_PACKETS] ");
-        if (marker < 0) return 0;
-        int start = marker + "[PROGRESS_PACKETS] ".length();
-        int end = start;
-        while (end < content.length() && Character.isDigit(content.charAt(end))) end++;
-        try { return Long.parseLong(content.substring(start, end)); } catch (NumberFormatException ex) { return 0; }
+    private boolean validWorkers(JsonNode workers, int expected, long remaining) {
+        if (!workers.isArray() || workers.size() != expected) return false;
+        for (int i = 0; i < expected; ++i) {
+            JsonNode worker = workers.get(i);
+            long count = worker.path("packets").asLong(-1);
+            if (worker.path("id").asInt(-1) != i || count < 0 || count > remaining) return false;
+            remaining -= count;
+        }
+        return remaining == 0;
     }
 
-    private void updateProgress(String id, long packets, String stage) {
-        jdbc.update("UPDATE analysis_jobs SET packets_processed=?,stage=? WHERE id=?", packets, stage, id);
+    private JsonNode parseTelemetry(String json) {
+        if (json == null) return null;
+        try { return mapper.readTree(json); }
+        catch (IOException ex) { throw new IllegalStateException("Invalid progress snapshot", ex); }
     }
 
     private List<String> command(AnalysisRequest req, Path input, Path output, Path report) {
         List<String> c = new ArrayList<>();
-        Path bin = Path.of(executable); c.add((bin.isAbsolute() ? bin : root.resolve(bin)).normalize().toString());
+        c.add(executable.toString());
         c.add(input.toString()); c.add(output.toString());
+        c.add("--progress-json");
         req.getBlockApps().forEach(v -> { c.add("--block-app"); c.add(v); });
         req.getBlockIps().forEach(v -> { c.add("--block-ip"); c.add(v); });
         req.getBlockDomains().forEach(v -> { c.add("--block-domain"); c.add(v); });
@@ -194,26 +306,53 @@ public class AnalyzerService {
         return c;
     }
 
-    private void update(String id, String status, int progress, String stage, String error, String response, boolean start) {
-        if (start) jdbc.update("UPDATE analysis_jobs SET status=?,progress=?,stage=?,started_at=? WHERE id=?", status, progress, stage, Timestamp.from(Instant.now()), id);
-        else jdbc.update("UPDATE analysis_jobs SET status=?,progress=?,stage=?,error_message=?,response_json=?,completed_at=? WHERE id=?",
-                status, progress, stage, error, response, "RUNNING".equals(status) ? null : Timestamp.from(Instant.now()), id);
-    }
-
     @Scheduled(fixedDelayString = "${packet.analyzer.cleanup-interval-ms:3600000}")
-    public void cleanupExpiredJobs() {
+    public void cleanupExpiredJobs() throws IOException {
+        for (String id : jobs.expired(retentionHours)) {
+            try {
+                removeJobFiles(jobDirectory(id));
+                jobs.removeExpired(id, retentionHours);
+            } catch (IOException | RuntimeException ex) {
+                log.warn("Could not expire job {}. Will retry next sweep.", id, ex);
+            }
+        }
+        Path base = root.resolve("runtime/jobs");
+        if (!Files.isDirectory(base, LinkOption.NOFOLLOW_LINKS)) return;
         Instant cutoff = Instant.now().minus(Duration.ofHours(retentionHours));
-        List<String> expired = jdbc.query("SELECT id FROM analysis_jobs WHERE created_at < ? AND status IN ('COMPLETED','FAILED')",
-                (rs, n) -> rs.getString(1), Timestamp.from(cutoff));
-        for (String id : expired) {
-            try { deleteTree(jobDirectory(id)); } catch (IOException ignored) { continue; }
-            jdbc.update("DELETE FROM analysis_jobs WHERE id=?", id);
+        try (var dirs = Files.newDirectoryStream(base)) {
+            for (Path dir : dirs) {
+                String id = dir.getFileName().toString();
+                if (!id.matches("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")) continue;
+                try {
+                    if (Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)
+                            && Files.getLastModifiedTime(dir).toInstant().isBefore(cutoff)
+                            && !jobs.exists(id)) {
+                        removeJobFiles(dir);
+                    }
+                } catch (IOException | RuntimeException ex) {
+                    log.warn("Could not clean orphan directory {}", id, ex);
+                }
+            }
         }
     }
 
-    private void deleteTree(Path dir) throws IOException {
-        if (!Files.exists(dir)) return;
-        try (var paths = Files.walk(dir)) { paths.sorted(java.util.Comparator.reverseOrder()).forEach(path -> { try { Files.deleteIfExists(path); } catch (IOException e) { throw new java.io.UncheckedIOException(e); } }); }
+    private void removeJobFiles(Path dir) throws IOException {
+        if (Files.notExists(dir, LinkOption.NOFOLLOW_LINKS)) return;
+        if (Files.isSymbolicLink(dir.getParent()) || Files.isSymbolicLink(dir.getParent().getParent())
+                || !Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Expected a job directory");
+        }
+        for (String file : List.of("input.pcap", "output.pcap", "report.json", "analyzer.log", "progress.log")) {
+            Files.deleteIfExists(dir.resolve(file));
+        }
+        try (var pending = Files.newDirectoryStream(dir, ".dpi-output-*")) {
+            for (Path folder : pending) {
+                if (!Files.isDirectory(folder, LinkOption.NOFOLLOW_LINKS)) continue;
+                Files.deleteIfExists(folder.resolve("output.pcap"));
+                Files.deleteIfExists(folder);
+            }
+        }
+        Files.deleteIfExists(dir);
     }
 
     private Path jobDirectory(String id) {
@@ -255,7 +394,15 @@ public class AnalyzerService {
 
     private String humanSize(long size) { return String.format("%.1f MB", size / 1048576.0); }
 
-    @PreDestroy public void shutdown() { executor.shutdown(); }
+    @PreDestroy
+    public void shutdown() {
+        executor.shutdownNow();
+        try {
+            if (!executor.awaitTermination(10, TimeUnit.SECONDS)) log.warn("Analysis workers still stopping");
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        }
+    }
     public record JobView(String id, String status, int progress, long packetsProcessed, String stage, String error, String responseJson,
-                          String inputFilename, Instant createdAt, Instant startedAt, Instant completedAt) { }
+                          String inputFilename, Instant createdAt, Instant startedAt, Instant completedAt, JsonNode telemetry) { }
 }

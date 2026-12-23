@@ -29,3 +29,9 @@ result*.pcap
 *.suo
 Thumbs.db
 .DS_Store
+
+# Deployment secrets, runtime uploads and reports
+.env
+.env.*
+/runtime/
+/backend/spring-api/target/

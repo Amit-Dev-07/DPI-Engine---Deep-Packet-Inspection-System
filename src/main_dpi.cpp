@@ -27,6 +27,7 @@ Options:
   --block-domain <dom>   Block domain; supports simple wildcards like *.facebook.com
   --rules <file>         Load blocking rules from file
   --json-report <file>   Write dashboard-ready JSON report
+  --progress-json        Count records and emit live JSON snapshots on stderr
   --lbs <n>              Number of load balancer threads (default: 2)
   --fps <n>              Fast path threads per load balancer (default: 2)
   --verbose              Enable verbose output
@@ -119,6 +120,8 @@ int main(int argc, char* argv[]) {
             } else if (arg == "--fps") {
                 if (!requireValue(i, argc, arg)) return 1;
                 config.fps_per_lb = parsePositiveInt(argv[++i], arg);
+            } else if (arg == "--progress-json") {
+                config.progress_json = true;
             } else if (arg == "--verbose") {
                 config.verbose = true;
             } else if (arg == "--help" || arg == "-h") {
